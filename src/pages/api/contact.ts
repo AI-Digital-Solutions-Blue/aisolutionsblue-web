@@ -101,10 +101,11 @@ export const POST: APIRoute = async ({ request, clientAddress }) => {
         502,
         'No se ha podido confirmar el envío. Inténtalo de nuevo en unos minutos.',
       );
-    // The lead is also reported to Meta from the server, only with advertising consent.
+    // The lead is also reported to Meta from the server, only with consent: advertising cookies or
+    // the form's optional box. Without cookies there are no _fbp/_fbc; the ad click (fbclid) still counts.
     const pixelId = tracking.metaPixelId;
     const token = process.env.META_CAPI_TOKEN || import.meta.env.META_CAPI_TOKEN;
-    if (data.adsConsent && pixelId && token)
+    if (data.metaConsent && pixelId && token)
       await sendLead(data, {
         pixelId,
         token,

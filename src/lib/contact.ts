@@ -41,6 +41,11 @@ export interface ContactData {
   attribution: Attribution;
   /** The visitor accepted advertising cookies: their lead may be reported to Meta and Google. */
   adsConsent: boolean;
+  /**
+   * The lead may be reported to Meta from the server: advertising cookies, or the form's own
+   * optional box (unticked by default), which covers only this submission.
+   */
+  metaConsent: boolean;
   /** Meta browser identifiers, only sent with advertising consent. */
   fbp: string;
   fbc: string;
@@ -101,6 +106,7 @@ export function validateContact(form: URLSearchParams): Validation {
       requestId,
       attribution: cleanAttribution((key) => form.get(key)),
       adsConsent,
+      metaConsent: adsConsent || get('consent_meta') === 'yes',
       fbp: adsConsent ? cleanMetaId(get('fbp')) : '',
       fbc: adsConsent ? cleanMetaId(get('fbc')) : '',
     },
@@ -125,6 +131,9 @@ export function contactEmail(data: ContactData) {
       data.message,
       '',
       'El visitante ha aceptado la política de privacidad y los términos y condiciones.',
+      ...(data.metaConsent && !data.adsConsent
+        ? ['También ha aceptado que se informe a Meta del envío, para medir los anuncios.']
+        : []),
       ...origin(data.attribution),
     ].join('\n'),
   };

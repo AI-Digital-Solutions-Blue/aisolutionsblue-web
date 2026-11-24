@@ -103,3 +103,28 @@ test('sin email, el Lead para Meta se empareja solo con el teléfono', () => {
   assert.equal(user.em, undefined);
   assert.ok(Array.isArray(user.ph));
 });
+
+test('la casilla opcional del formulario permite avisar a Meta sin cookies de publicidad', () => {
+  const result = validateContact(
+    form({ consent_meta: 'yes', fbp: 'fb.1.1730000000000.1234567890', fbclid: 'AbC123' }),
+  );
+  assert.ok(result.ok);
+  assert.equal(result.data.adsConsent, false);
+  assert.equal(result.data.metaConsent, true);
+  // Without advertising cookies the browser ids are not kept; the ad click still identifies the lead.
+  assert.equal(result.data.fbp, '');
+  const payload = leadPayload(
+    result.data,
+    { pixelId: '1', token: 't', url: 'https://aisolutionsblue.com/hablemos' },
+    1730000000000,
+  );
+  assert.equal(payload.data[0].user_data.fbc, 'fb.1.1730000000000.AbC123');
+  assert.match(contactEmail(result.data).text, /informe a Meta del envío/);
+});
+
+test('sin la casilla ni cookies de publicidad no se avisa a Meta', () => {
+  const result = validateContact(form({ consent_meta: 'no' }));
+  assert.ok(result.ok);
+  assert.equal(result.data.metaConsent, false);
+  assert.doesNotMatch(contactEmail(result.data).text, /Meta del envío/);
+});
