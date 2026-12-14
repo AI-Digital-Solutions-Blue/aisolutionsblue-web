@@ -1,6 +1,8 @@
 ---
-// Private contacts portal: every contact from the web form and from Meta's instant form.
-// Not linked anywhere and not indexed; protected by the team password.
+// Private contacts portal: every contact from the web forms and from Meta's instant form,
+// grouped by where each one stands (new, contacted, talking, client, discarded). One compact row
+// per contact; the row opens to call, write, read what they need, change the status and take
+// notes. Not linked anywhere and not indexed; protected by the team password.
 import '@fontsource-variable/manrope';
 import '@fontsource-variable/dm-sans';
 import '../../styles/admin.css';
@@ -9,7 +11,6 @@ import { describeAttribution } from '../../lib/attribution';
 import { adminPassword, isAdmin, NO_INDEX } from '../../lib/admin-auth';
 import {
   CONTACT_STATUSES,
-  isSource,
   isStatus,
   listContacts,
   STATUS_LABELS,
@@ -17,6 +18,7 @@ import {
   type ContactStatus,
   type StoredContact,
 } from '../../lib/contacts-store';
+import { CHANNEL_LABELS, CHANNELS, channelOfContact, isChannel } from '../../lib/funnel';
 
 export const prerender = false;
 for (const [name, value] of Object.entries(NO_INDEX)) Astro.response.headers.set(name, value);
@@ -47,15 +49,18 @@ const metaNotice =
       : metaState === 'error'
         ? `Meta respondió: ${metaDetail}`
         : '';
-const sourceParam = params.get('origen') || '';
-const statusParam = params.get('estado') || '';
-const source = isSource(sourceParam) ? sourceParam : undefined;
-const status = isStatus(statusParam) ? statusParam : undefined;
 
-// Where forms come back to: the same filters, without one-off messages.
+// Filters: status, channel and a free search. All three travel in the URL.
+const statusParam = params.get('estado') || '';
+const channelParam = params.get('canal') || '';
+const status = isStatus(statusParam) ? statusParam : undefined;
+const channel = isChannel(channelParam) ? channelParam : undefined;
+const query = (params.get('q') || '').trim().slice(0, 80);
+
 const backParams = new URLSearchParams();
-if (source) backParams.set('origen', source);
 if (status) backParams.set('estado', status);
+if (channel) backParams.set('canal', channel);
+if (query) backParams.set('q', query);
 const back = backParams.size ? `?${backParams}` : '';
 
 const store = storeConfig();
@@ -65,25 +70,118 @@ if (signedIn) {
   if (!store) loadError = 'Falta conectar la base de datos (SUPABASE_URL y SUPABASE_SECRET_KEY).';
   else
     try {
-      all = await listContacts(store, source ? { source } : {});
+      all = await listContacts(store);
     } catch {
       loadError = 'No se han podido cargar los contactos. Recarga la página en un momento.';
     }
 }
-const counts = Object.fromEntries(
-  CONTACT_STATUSES.map((s) => [s, all.filter((c) => c.status === s).length]),
-) as Record<ContactStatus, number>;
-const contacts = status ? all.filter((c) => c.status === status) : all;
 
-const when = new Intl.DateTimeFormat('es-ES', {
+const normalize = (text: string) => text.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const matchesQuery = (contact: StoredContact) => {
+  if (!query) return true;
+  const haystack = normalize(
+    [contact.name, contact.company, contact.email, contact.phone, contact.message, contact.notes]
+      .filter(Boolean)
+      .join(' '),
+  );
+  const digits = query.replace(/\D/g, '');
+  return (
+    haystack.includes(normalize(query)) ||
+    (digits.length >= 4 && (contact.phone || '').replace(/\D/g, '').includes(digits))
+  );
+};
+// Counts follow the channel and the search, so the status cards always add up.
+const scoped = all.filter(
+  (contact) => (!channel || channelOfContact(contact) === channel) && matchesQuery(contact),
+);
+const counts = Object.fromEntries(
+  CONTACT_STATUSES.map((s) => [s, scoped.filter((c) => c.status === s).length]),
+) as Record<ContactStatus, number>;
+const channelCounts = Object.fromEntries(
+  CHANNELS.map((c) => [c, all.filter((contact) => channelOfContact(contact) === c).length]),
+) as Record<(typeof CHANNELS)[number], number>;
+const visible = status ? scoped.filter((c) => c.status === status) : scoped;
+
+/** Groups in the order a lead moves through them; discarded ones last and folded. */
+const GROUPS: { status: ContactStatus; title: string; hint: string }[] = [
+  {
+    status: 'nuevo',
+    title: 'Nuevos',
+    hint: 'Sin clasificar todavía: el primer paso es contactarlos.',
+  },
+  { status: 'contactado', title: 'Contactados', hint: 'Ya les hemos escrito o llamado.' },
+  { status: 'en_conversacion', title: 'En conversación', hint: 'Hay interés y estamos hablando.' },
+  { status: 'cliente', title: 'Clientes', hint: 'Han dicho que sí.' },
+  { status: 'descartado', title: 'Descartados', hint: 'Pruebas, spam o sin interés.' },
+];
+const groups = GROUPS.map((group) => ({
+  ...group,
+  contacts: visible.filter((contact) => contact.status === group.status),
+})).filter((group) => group.contacts.length > 0);
+
+/* ---------- How each contact reads ---------- */
+const dayFormat = new Intl.DateTimeFormat('es-ES', {
   day: 'numeric',
   month: 'short',
+  timeZone: 'Atlantic/Canary',
+});
+const fullFormat = new Intl.DateTimeFormat('es-ES', {
+  day: 'numeric',
+  month: 'long',
   year: 'numeric',
   hour: '2-digit',
   minute: '2-digit',
   timeZone: 'Atlantic/Canary',
 });
-const origin = (contact: StoredContact) => {
+const canaryDay = (date: Date) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Atlantic/Canary' }).format(date);
+const ago = (iso: string) => {
+  const then = new Date(iso);
+  const days = Math.round(
+    (Date.parse(canaryDay(new Date())) - Date.parse(canaryDay(then))) / 86_400_000,
+  );
+  if (days <= 0) return 'Hoy';
+  if (days === 1) return 'Ayer';
+  if (days < 7) return `Hace ${days} días`;
+  return dayFormat.format(then);
+};
+const platformOf = (contact: StoredContact) => {
+  const a = contact.attribution || {};
+  const hint = `${contact.meta?.platform || ''} ${a.utm_source || ''} ${a.referrer || ''}`;
+  if (/\big\b|instagram/i.test(hint)) return 'Instagram';
+  if (/\bfb\b|facebook/i.test(hint)) return 'Facebook';
+  return '';
+};
+const pathOf = (landing = '') => {
+  try {
+    return new URL(landing, 'https://aisolutionsblue.com').pathname;
+  } catch {
+    return '';
+  }
+};
+/** Where the contact came from, in a few words; the raw data stays under «Datos técnicos». */
+const originSummary = (contact: StoredContact) => {
+  const ch = channelOfContact(contact);
+  const lines: string[] = [];
+  const platform = platformOf(contact);
+  const head =
+    contact.source === 'meta_form'
+      ? `Formulario de Meta${platform ? ` · ${platform}` : ''}`
+      : `${CHANNEL_LABELS[ch]}${platform && ch === 'meta' ? ` · ${platform}` : ''}`;
+  lines.push(head);
+  const ad =
+    contact.source === 'meta_form' ? contact.meta?.ad_name : contact.attribution?.utm_content;
+  if (ad) lines.push(`Anuncio: ${ad}`);
+  const campaign =
+    contact.source === 'meta_form'
+      ? contact.meta?.campaign_name
+      : contact.attribution?.utm_campaign;
+  if (campaign) lines.push(`Campaña: ${campaign}`);
+  const page = contact.source === 'web' ? pathOf(contact.attribution?.landing) : '';
+  if (page) lines.push(`Entró por: ${page}`);
+  return lines;
+};
+const technical = (contact: StoredContact) => {
   if (contact.source === 'meta_form') {
     const m = contact.meta || {};
     return [
@@ -91,11 +189,15 @@ const origin = (contact: StoredContact) => {
       m.adset_name && `Conjunto: ${m.adset_name}`,
       m.ad_name && `Anuncio: ${m.ad_name}`,
       m.platform && `Plataforma: ${m.platform}`,
-      !m.campaign_name && m.form_id && `Formulario: ${m.form_id}`,
+      m.form_id && `Formulario: ${m.form_id}`,
     ].filter(Boolean) as string[];
   }
-  const lines = describeAttribution(contact.attribution || {});
-  return lines.length ? lines : ['Visita directa'];
+  return describeAttribution(contact.attribution || {});
+};
+const needOf = (contact: StoredContact) => {
+  const interest = contact.interest && contact.interest !== 'Sin indicar' ? contact.interest : '';
+  const text = interest || contact.message || '';
+  return text.length > 110 ? `${text.slice(0, 107).trimEnd()}…` : text;
 };
 const initials = (name: string) =>
   name
@@ -105,22 +207,37 @@ const initials = (name: string) =>
     .map((part) => part[0]?.toUpperCase() || '')
     .join('') || '?';
 const hue = (text: string) => [...text].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) % 360, 7);
-const link = (next: { origen?: string; estado?: string }) => {
-  const query = new URLSearchParams();
-  const o = 'origen' in next ? next.origen : source;
+const link = (next: { estado?: string; canal?: string; q?: string }) => {
+  const out = new URLSearchParams();
   const e = 'estado' in next ? next.estado : status;
-  if (o) query.set('origen', o);
-  if (e) query.set('estado', e);
-  const text = query.toString();
+  const c = 'canal' in next ? next.canal : channel;
+  const q = 'q' in next ? next.q : query;
+  if (e) out.set('estado', e);
+  if (c) out.set('canal', c);
+  if (q) out.set('q', q);
+  const text = out.toString();
   return text ? `/admin?${text}` : '/admin';
+};
+const SHORT_CHANNEL: Record<(typeof CHANNELS)[number], string> = {
+  google_ads: 'Google Ads',
+  meta: 'Meta',
+  organico: 'Google',
+  directo: 'Directo',
+  otros: 'Otros',
 };
 const icons = {
   phone: 'M5 3h4l2 5-3 2a15 15 0 0 0 6 6l2-3 5 2v4a2 2 0 0 1-2 2C9 21 3 15 3 5a2 2 0 0 1 2-2Z',
   mail: 'M3 5h18v14H3zM3 5l9 7 9-7',
-  web: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18',
-  meta: 'M4 15.5C4 10 6.5 6 9 6c3 0 5 6.5 7 9.5 1 1.5 2 2.5 3 2.5 1.6 0 2-2 2-4 0-4-2-8-4.5-8C13 6 11 12 8.5 15.5 7.5 17 6.5 18 5.5 18 4.5 18 4 17 4 15.5Z',
   trash: 'M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6',
   pin: 'M12 21s-7-6.2-7-11a7 7 0 1 1 14 0c0 4.8-7 11-7 11ZM12 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14ZM21 21l-4.5-4.5',
+  chevron: 'm6 9 6 6 6-6',
+  whatsapp:
+    'M4 20l1.3-4A8 8 0 1 1 8 18.7L4 20ZM9 8.5c0 3 2.5 6.5 6.5 6.5l1-1.5-2-1-1 1c-1-.5-2-1.5-2.5-2.5l1-1-1-2-1.5 1Z',
+};
+const whatsappLink = (phone: string) => {
+  const digits = phone.replace(/\D/g, '');
+  return `https://wa.me/${digits.length === 9 ? `34${digits}` : digits}`;
 };
 ---
 
@@ -162,7 +279,7 @@ const icons = {
   <AdminLayout
     title="Contactos"
     section="contactos"
-    subtitle={`${all.length} ${all.length === 1 ? 'contacto' : 'contactos'}${source ? (source === 'web' ? ' de la web' : ' de Meta') : ''} · los más recientes primero`}
+    subtitle={`${all.length} ${all.length === 1 ? 'contacto' : 'contactos'} · ${counts.nuevo} ${counts.nuevo === 1 ? 'nuevo' : 'nuevos'} por atender`}
   >
     <form slot="actions" method="post" action="/api/admin/meta-page">
       <button
@@ -192,7 +309,7 @@ const icons = {
         aria-current={!status ? 'page' : undefined}
       >
         <span>Todos</span>
-        <strong class="tnum">{all.length}</strong>
+        <strong class="tnum">{scoped.length}</strong>
       </a>
       {CONTACT_STATUSES.map((s) => (
         <a
@@ -209,148 +326,251 @@ const icons = {
       ))}
     </nav>
 
-    <div class="toolbar">
-      <nav class="segmented" aria-label="Filtrar por origen">
-        <a href={link({ origen: undefined })} aria-current={!source ? 'page' : undefined}>
-          Todos los orígenes
+    <div class="toolbar leads-toolbar">
+      <form class="search" method="get" action="/admin" role="search">
+        {status && <input type="hidden" name="estado" value={status} />}
+        {channel && <input type="hidden" name="canal" value={channel} />}
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d={icons.search} />
+        </svg>
+        <input
+          class="field"
+          type="search"
+          name="q"
+          value={query}
+          placeholder="Buscar por nombre, empresa, teléfono o email"
+          aria-label="Buscar contactos"
+        />
+      </form>
+      <nav class="segmented" aria-label="Filtrar por canal">
+        <a href={link({ canal: undefined })} aria-current={!channel ? 'page' : undefined}>
+          Todos los canales
         </a>
-        <a href={link({ origen: 'web' })} aria-current={source === 'web' ? 'page' : undefined}>
-          Web
-        </a>
-        <a
-          href={link({ origen: 'meta_form' })}
-          aria-current={source === 'meta_form' ? 'page' : undefined}
-        >
-          Meta
-        </a>
+        {CHANNELS.filter((c) => channelCounts[c] > 0).map((c) => (
+          <a href={link({ canal: c })} aria-current={channel === c ? 'page' : undefined}>
+            {SHORT_CHANNEL[c]}
+          </a>
+        ))}
       </nav>
     </div>
 
-    {!loadError && contacts.length === 0 && (
+    {query && (
+      <p class="search-note">
+        {visible.length} {visible.length === 1 ? 'resultado' : 'resultados'} para «{query}» ·{' '}
+        <a href={link({ q: undefined })}>Quitar búsqueda</a>
+      </p>
+    )}
+
+    {!loadError && visible.length === 0 && (
       <div class="card empty">
         <strong>No hay contactos aquí</strong>
         <span>Cuando llegue uno con estos filtros, aparecerá en esta lista.</span>
       </div>
     )}
 
-    <div class="leads">
-      {contacts.map((contact) => (
-        <article class="card lead" id={`c-${contact.id}`}>
-          <div class="lead-main">
-            <div class="lead-top">
-              <span class="avatar" style={`--h:${hue(contact.name)}`} aria-hidden="true">
-                {initials(contact.name)}
-              </span>
-              <div class="who">
-                <h2>{contact.name}</h2>
-                <div class="meta-line">
-                  <span class={`origin-tag ${contact.source}`}>
-                    <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-                      <path d={contact.source === 'meta_form' ? icons.meta : icons.web} />
-                    </svg>
-                    {contact.source === 'meta_form' ? 'Formulario de Meta' : 'Formulario web'}
-                  </span>
-                  <span class="dot" aria-hidden="true" />
-                  <time datetime={contact.created_at}>
-                    {when.format(new Date(contact.created_at))}
-                  </time>
-                </div>
-              </div>
-              <span class={`pill ${contact.status}`}>{STATUS_LABELS[contact.status]}</span>
-            </div>
+    <div class="groups">
+      {groups.map((group) => (
+        <details
+          class={`group ${group.status}`}
+          open={group.status !== 'descartado' || status === 'descartado'}
+        >
+          <summary class="group-head">
+            <span class={`pill ${group.status}`}>{group.title}</span>
+            <span class="group-count tnum">{group.contacts.length}</span>
+            <span class="group-hint">{group.hint}</span>
+            <svg
+              class="group-chevron"
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              aria-hidden="true"
+            >
+              <path d={icons.chevron} />
+            </svg>
+          </summary>
 
-            {(contact.phone || contact.email) && (
-              <div class="reach">
-                {contact.phone && (
-                  <a class="chip" href={`tel:${contact.phone.replace(/[^\d+]/g, '')}`}>
-                    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-                      <path d={icons.phone} />
+          <div class="card rows">
+            {group.contacts.map((contact) => {
+              const ch = channelOfContact(contact);
+              return (
+                <details class="row" id={`c-${contact.id}`}>
+                  <summary class="row-line">
+                    <span class="avatar" style={`--h:${hue(contact.name)}`} aria-hidden="true">
+                      {initials(contact.name)}
+                    </span>
+                    <span class="row-who">
+                      <b>{contact.name}</b>
+                      <small>{contact.company || contact.phone || contact.email || '—'}</small>
+                    </span>
+                    <span class="row-need">{needOf(contact) || 'Sin indicar'}</span>
+                    <span class={`channel ${ch}`}>{SHORT_CHANNEL[ch]}</span>
+                    <time class="row-when" datetime={contact.created_at}>
+                      {ago(contact.created_at)}
+                    </time>
+                    <svg
+                      class="row-chevron"
+                      viewBox="0 0 24 24"
+                      width="18"
+                      height="18"
+                      aria-hidden="true"
+                    >
+                      <path d={icons.chevron} />
                     </svg>
-                    {contact.phone}
-                  </a>
-                )}
-                {contact.email && (
-                  <a class="chip" href={`mailto:${contact.email}`}>
-                    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-                      <path d={icons.mail} />
-                    </svg>
-                    {contact.email}
-                  </a>
-                )}
-              </div>
-            )}
+                  </summary>
 
-            {contact.interest && (
-              <div class="need">
-                <span>Necesita</span>
-                {contact.interest}
-              </div>
-            )}
-            {contact.message && <blockquote class="message">{contact.message}</blockquote>}
+                  <div class="row-body">
+                    <div class="row-info">
+                      <div class="reach">
+                        {contact.phone && (
+                          <a class="chip" href={`tel:${contact.phone.replace(/[^\d+]/g, '')}`}>
+                            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                              <path d={icons.phone} />
+                            </svg>
+                            {contact.phone}
+                          </a>
+                        )}
+                        {contact.phone && (
+                          <a
+                            class="chip"
+                            href={whatsappLink(contact.phone)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                              <path d={icons.whatsapp} />
+                            </svg>
+                            WhatsApp
+                          </a>
+                        )}
+                        {contact.email && (
+                          <a class="chip" href={`mailto:${contact.email}`}>
+                            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                              <path d={icons.mail} />
+                            </svg>
+                            {contact.email}
+                          </a>
+                        )}
+                      </div>
 
-            <div class="origin">
-              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-                <path d={icons.pin} />
-              </svg>
-              <ul>
-                {origin(contact).map((line) => (
-                  <li>{line}</li>
-                ))}
-              </ul>
-            </div>
+                      <dl class="facts">
+                        {contact.company && (
+                          <div>
+                            <dt>Empresa</dt>
+                            <dd>{contact.company}</dd>
+                          </div>
+                        )}
+                        <div>
+                          <dt>Llegó</dt>
+                          <dd>{fullFormat.format(new Date(contact.created_at))}</dd>
+                        </div>
+                        {contact.interest && contact.interest !== 'Sin indicar' && (
+                          <div>
+                            <dt>Interés</dt>
+                            <dd>{contact.interest}</dd>
+                          </div>
+                        )}
+                      </dl>
+
+                      {contact.message && (
+                        <div class="need">
+                          <span>Qué necesita</span>
+                          <blockquote class="message">{contact.message}</blockquote>
+                        </div>
+                      )}
+
+                      <div class="origin">
+                        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                          <path d={icons.pin} />
+                        </svg>
+                        <div>
+                          <ul>
+                            {originSummary(contact).map((line, i) => (
+                              <li class={i === 0 ? 'origin-head' : ''}>{line}</li>
+                            ))}
+                          </ul>
+                          {technical(contact).length > 0 && (
+                            <details class="tech">
+                              <summary>Ver datos técnicos</summary>
+                              <ul>
+                                {technical(contact).map((line) => (
+                                  <li>{line}</li>
+                                ))}
+                              </ul>
+                            </details>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="row-side">
+                      <form class="lead-form" method="post" action="/api/admin/contact">
+                        <input type="hidden" name="id" value={contact.id} />
+                        <input type="hidden" name="back" value={back} />
+                        <label for={`s-${contact.id}`}>Estado</label>
+                        <select class="field" id={`s-${contact.id}`} name="status">
+                          {CONTACT_STATUSES.map((s) => (
+                            <option value={s} selected={contact.status === s}>
+                              {STATUS_LABELS[s]}
+                            </option>
+                          ))}
+                        </select>
+                        <label for={`n-${contact.id}`}>Notas</label>
+                        <textarea
+                          class="field"
+                          id={`n-${contact.id}`}
+                          name="notes"
+                          rows="3"
+                          maxlength="4000"
+                          placeholder="Qué habéis hablado, próximos pasos…"
+                          set:text={contact.notes || ''}
+                        ></textarea>
+                        <button class="btn btn-primary" type="submit">
+                          Guardar
+                        </button>
+                      </form>
+                      <details class="delete">
+                        <summary class="btn btn-quiet danger">
+                          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                            <path d={icons.trash} />
+                          </svg>
+                          Eliminar contacto
+                        </summary>
+                        <form method="post" action="/api/admin/contact">
+                          <input type="hidden" name="id" value={contact.id} />
+                          <input type="hidden" name="back" value={back} />
+                          <input type="hidden" name="action" value="delete" />
+                          <p>
+                            Se borrará <b>{contact.name}</b> para siempre. No se puede deshacer.
+                          </p>
+                          <button class="btn btn-danger" type="submit">
+                            Sí, eliminar
+                          </button>
+                        </form>
+                      </details>
+                    </div>
+                  </div>
+                </details>
+              );
+            })}
           </div>
-
-          <div class="lead-side">
-            <form class="lead-form" method="post" action="/api/admin/contact">
-              <input type="hidden" name="id" value={contact.id} />
-              <input type="hidden" name="back" value={back} />
-              <label for={`s-${contact.id}`}>Estado</label>
-              <select class="field" id={`s-${contact.id}`} name="status">
-                {CONTACT_STATUSES.map((s) => (
-                  <option value={s} selected={contact.status === s}>
-                    {STATUS_LABELS[s]}
-                  </option>
-                ))}
-              </select>
-              <label for={`n-${contact.id}`}>Notas</label>
-              <textarea
-                class="field"
-                id={`n-${contact.id}`}
-                name="notes"
-                rows="3"
-                maxlength="4000"
-                placeholder="Qué habéis hablado, próximos pasos…"
-                set:text={contact.notes || ''}
-              ></textarea>
-              <button class="btn btn-primary" type="submit">
-                Guardar
-              </button>
-            </form>
-            <details class="delete">
-              <summary class="btn btn-quiet danger">
-                <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-                  <path d={icons.trash} />
-                </svg>
-                Eliminar contacto
-              </summary>
-              <form method="post" action="/api/admin/contact">
-                <input type="hidden" name="id" value={contact.id} />
-                <input type="hidden" name="back" value={back} />
-                <input type="hidden" name="action" value="delete" />
-                <p>
-                  Se borrará <b>{contact.name}</b> para siempre. No se puede deshacer.
-                </p>
-                <button class="btn btn-danger" type="submit">
-                  Sí, eliminar
-                </button>
-              </form>
-            </details>
-          </div>
-        </article>
+        </details>
       ))}
     </div>
   </AdminLayout>
 )}
+
+<script>
+  // After saving, the page comes back to the contact: open its row (and its group) and show it.
+  const target = location.hash.startsWith('#c-')
+    ? document.getElementById(location.hash.slice(1))
+    : null;
+  if (target instanceof HTMLDetailsElement) {
+    target.open = true;
+    const group = target.closest('details.group');
+    if (group instanceof HTMLDetailsElement) group.open = true;
+    target.scrollIntoView({ block: 'center' });
+  }
+</script>
 
 <style is:global>
   .stats {
@@ -416,6 +636,38 @@ const icons = {
       0 0 0 3px rgb(47 91 255 / 12%),
       var(--shadow);
   }
+
+  /* ---------- Search and channel ---------- */
+  .leads-toolbar {
+    justify-content: space-between;
+  }
+  .search {
+    position: relative;
+    flex: 1 1 320px;
+    max-width: 440px;
+  }
+  .search svg {
+    position: absolute;
+    left: 13px;
+    top: 50%;
+    translate: 0 -50%;
+    fill: none;
+    stroke: var(--faint);
+    stroke-width: 2;
+    stroke-linecap: round;
+  }
+  .search .field {
+    height: 40px;
+    padding-left: 38px;
+  }
+  .search-note {
+    margin: -8px 0 18px;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+  .search-note a {
+    color: var(--blue);
+  }
   .empty {
     display: grid;
     gap: 4px;
@@ -427,100 +679,177 @@ const icons = {
     color: var(--ink);
     font-family: var(--display);
   }
-  .leads {
+
+  /* ---------- Groups by status ---------- */
+  .groups {
     display: grid;
-    gap: 14px;
+    gap: 22px;
   }
-  .lead {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 300px;
-    scroll-margin-top: 80px;
-    transition: box-shadow 0.2s;
+  .group > summary {
+    list-style: none;
   }
-  .lead:hover {
-    box-shadow: var(--shadow-hover);
+  .group > summary::-webkit-details-marker,
+  .row > summary::-webkit-details-marker,
+  .tech > summary::-webkit-details-marker {
+    display: none;
   }
-  .lead:target {
-    border-color: var(--blue);
-  }
-  .lead-main {
-    padding: 22px 24px;
-    min-width: 0;
-  }
-  .lead-top {
+  .group-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .group-head .pill {
+    height: 28px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+  .group-count {
+    font: 700 15px/1 var(--display);
+    color: var(--ink);
+  }
+  .group-hint {
+    font-size: 13px;
+    color: var(--faint);
+  }
+  .group-chevron {
+    margin-left: auto;
+    fill: none;
+    stroke: var(--faint);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform 0.2s;
+  }
+  .group:not([open]) .group-chevron {
+    transform: rotate(-90deg);
+  }
+  .group.descartado .rows {
+    opacity: 0.85;
+  }
+
+  /* ---------- One row per contact ---------- */
+  .rows {
+    overflow: hidden;
+  }
+  .row + .row {
+    border-top: 1px solid var(--line-2);
+  }
+  .row-line {
+    display: grid;
+    grid-template-columns: 36px minmax(150px, 1.1fr) minmax(0, 2fr) 92px 78px 18px;
+    align-items: center;
     gap: 14px;
+    padding: 12px 18px;
+    cursor: pointer;
+    list-style: none;
+    transition: background 0.15s;
+  }
+  .row-line:hover {
+    background: #f8f9fd;
+  }
+  .row[open] > .row-line {
+    background: #f6f8fe;
   }
   .avatar {
     display: grid;
     place-items: center;
-    width: 44px;
-    height: 44px;
-    border-radius: 12px;
-    flex-shrink: 0;
-    font: 700 15px/1 var(--display);
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    font: 700 13px/1 var(--display);
     color: hsl(var(--h) 55% 34%);
     background: hsl(var(--h) 80% 94%);
   }
-  .who {
+  .row-who {
+    display: grid;
     min-width: 0;
-    flex: 1;
   }
-  .who h2 {
-    font-size: 18px;
-    font-weight: 700;
-    line-height: 1.3;
-    overflow-wrap: anywhere;
+  .row-who b,
+  .row-who small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .company {
-    margin: 1px 0 0;
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--ink-2);
+  .row-who b {
+    font-weight: 650;
   }
-  .meta-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-    margin-top: 3px;
-    font-size: 13px;
+  .row-who small {
+    font-size: 12.5px;
     color: var(--muted);
   }
-  .origin-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
+  .row-need {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14px;
+    color: var(--ink-2);
   }
-  .origin-tag svg,
-  .chip svg,
-  .origin svg,
-  .delete svg {
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.8;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    flex-shrink: 0;
+  .channel {
+    justify-self: start;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 650;
+    white-space: nowrap;
+    background: var(--grey-soft);
+    color: var(--ink-2);
   }
-  .origin-tag.meta_form svg {
+  .channel.meta {
+    background: #e7f0ff;
     color: var(--meta);
   }
-  .origin-tag.web svg {
-    color: var(--blue);
+  .channel.google_ads {
+    background: #fff4d6;
+    color: #8a5a00;
   }
-  .dot {
-    width: 3px;
-    height: 3px;
-    border-radius: 50%;
-    background: var(--faint);
+  .channel.organico {
+    background: var(--green-soft);
+    color: var(--green);
+  }
+  .channel.directo {
+    background: var(--violet-soft);
+    color: var(--violet);
+  }
+  .row-when {
+    font-size: 13px;
+    color: var(--muted);
+    text-align: right;
+    white-space: nowrap;
+  }
+  .row-chevron {
+    fill: none;
+    stroke: var(--faint);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform 0.2s;
+  }
+  .row[open] .row-chevron {
+    transform: rotate(180deg);
+  }
+
+  /* ---------- The open row ---------- */
+  .row-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    border-top: 1px solid var(--line-2);
+    background: #fff;
+  }
+  .row-info {
+    display: grid;
+    align-content: start;
+    gap: 16px;
+    padding: 20px 22px 22px 68px;
+    min-width: 0;
   }
   .reach {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 16px;
   }
   .chip {
     display: inline-flex;
@@ -540,6 +869,16 @@ const icons = {
       color 0.15s,
       background 0.15s;
   }
+  .chip svg,
+  .origin svg,
+  .delete svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
   .chip svg {
     color: var(--blue);
   }
@@ -548,21 +887,26 @@ const icons = {
     color: var(--blue-deep);
     background: var(--blue-soft);
   }
-  .need {
-    margin-top: 16px;
-    font-size: 14.5px;
+  .facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 28px;
+    margin: 0;
   }
-  .need span {
-    display: block;
+  .facts dt,
+  .need > span {
     font-size: 11.5px;
     font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--faint);
-    margin-bottom: 2px;
+  }
+  .facts dd {
+    margin: 2px 0 0;
+    font-size: 14.5px;
   }
   .message {
-    margin: 14px 0 0;
+    margin: 6px 0 0;
     padding: 12px 14px;
     border-radius: 12px;
     background: var(--bg);
@@ -574,34 +918,50 @@ const icons = {
   .origin {
     display: flex;
     gap: 8px;
-    margin-top: 16px;
     padding-top: 14px;
     border-top: 1px dashed var(--line);
-    font-size: 12.5px;
+    font-size: 13px;
     color: var(--muted);
+    min-width: 0;
   }
   .origin svg {
     margin-top: 2px;
     color: var(--faint);
   }
   .origin ul {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px 14px;
+    display: grid;
+    gap: 2px;
     margin: 0;
     padding: 0;
     list-style: none;
-    min-width: 0;
     overflow-wrap: anywhere;
   }
-  .lead-side {
+  .origin .origin-head {
+    color: var(--ink-2);
+    font-weight: 600;
+  }
+  .tech {
+    margin-top: 8px;
+  }
+  .tech summary {
+    width: fit-content;
+    list-style: none;
+    color: var(--blue);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .tech ul {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--faint);
+  }
+  .row-side {
     display: grid;
     align-content: start;
     gap: 10px;
-    padding: 22px 24px;
+    padding: 20px 22px;
     border-left: 1px solid var(--line-2);
     background: #fafbfd;
-    border-radius: 0 var(--radius) var(--radius) 0;
   }
   .lead-form {
     display: grid;
@@ -636,13 +996,13 @@ const icons = {
     width: fit-content;
     color: #e5776d;
   }
+  .delete summary::-webkit-details-marker {
+    display: none;
+  }
   .delete summary:hover,
   .delete[open] summary {
     color: var(--red);
     background: var(--red-soft);
-  }
-  .delete summary::-webkit-details-marker {
-    display: none;
   }
   .delete form {
     margin-top: 8px;
@@ -660,9 +1020,33 @@ const icons = {
     width: 100%;
     height: 34px;
   }
+
+  /* ---------- Smaller screens ---------- */
   @media (max-width: 1100px) {
     .stats {
       grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .row-line {
+      grid-template-columns: 36px minmax(0, 1fr) 84px 70px 18px;
+    }
+    .row-need {
+      display: none;
+    }
+  }
+  @media (max-width: 760px) {
+    .row-body {
+      grid-template-columns: 1fr;
+    }
+    .row-info {
+      padding: 16px 16px 18px;
+    }
+    .row-side {
+      border-left: 0;
+      border-top: 1px solid var(--line-2);
+      padding: 16px;
+    }
+    .group-hint {
+      display: none;
     }
   }
   @media (max-width: 560px) {
@@ -670,25 +1054,22 @@ const icons = {
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
     }
-  }
-  @media (max-width: 760px) {
-    .lead {
-      grid-template-columns: 1fr;
-    }
-    .lead-main,
-    .lead-side {
-      padding: 18px;
-    }
-    .lead-side {
-      border-left: 0;
-      border-top: 1px solid var(--line-2);
-      border-radius: 0 0 var(--radius) var(--radius);
-    }
     .stat {
       padding: 12px 14px;
     }
     .stat strong {
       font-size: 21px;
+    }
+    .row-line {
+      grid-template-columns: 34px minmax(0, 1fr) auto 16px;
+      gap: 10px;
+      padding: 12px 14px;
+    }
+    .row-line .channel {
+      display: none;
+    }
+    .search {
+      max-width: none;
     }
   }
 </style>

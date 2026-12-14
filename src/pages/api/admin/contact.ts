@@ -18,7 +18,8 @@ export const POST: APIRoute = async ({ request, cookies, redirect }) => {
   const form = await request.formData().catch(() => null);
   const id = String(form?.get('id') || '');
   const back = String(form?.get('back') || '');
-  const target = /^\?[\w=&-]{0,200}$/.test(back) ? `/admin${back}` : '/admin';
+  // Filters of the list (status, channel, search) travel back URL-encoded.
+  const target = /^\?[\w=&%+.-]{0,300}$/.test(back) ? `/admin${back}` : '/admin';
   const join = target.includes('?') ? '&' : '?';
 
   if (form?.get('action') === 'delete') {
